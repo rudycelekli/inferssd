@@ -249,6 +249,17 @@ int main(int argc, char ** argv) {
         const std::string dense = write(directory / "dense.gguf", { { "token_embd.weight", GGML_TYPE_F32, { 64, 16, 1 } } },
             true, 0, 1, 1);
         require(facts(dense)["experts"].is_null(), "a model without routed experts has a layout");
+        const std::string ordinary = write(directory / "ordinary-moe.gguf", {
+            { "blk.0.ffn_up_exps.weight", GGML_TYPE_F32, { 64, 32, 4 } },
+            { "blk.0.ffn_gate_exps.weight", GGML_TYPE_F32, { 64, 32, 4 } },
+            { "blk.0.ffn_down_exps.weight", GGML_TYPE_F32, { 32, 64, 4 } },
+            { "blk.1.ffn_up_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+            { "blk.1.ffn_gate_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+            { "blk.1.ffn_down_exps.weight", GGML_TYPE_F32, { 64, 64, 4 } },
+        }, true, 0, 1, 6);
+        const json ordinary_facts = facts(ordinary);
+        require(ordinary_facts["experts"].is_null() && ordinary_facts["tensors"].size() == 6,
+            "a model with different expert widths still reports its ordinary tensor facts");
         std::string error;
         require(facts((directory / "missing.gguf").string(), &error).is_null() && error.find("missing.gguf") != std::string::npos,
             "a missing model: " + error);

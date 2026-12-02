@@ -760,10 +760,7 @@ QWEN_FILES = [f"Q8_0/Qwen3.8-Flash-Next-Q8_0-{n:05}-of-00006.gguf" for n in rang
 
 
 def test_the_hub_takes_qwen_shards_without_its_prediction_head():
-    assert hub.selection("unsloth/Qwen3.6-35B-A3B-GGUF") == (
-        "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "UD-Q4_K_XL",
-    )
+    assert hub.MODELS["unsloth/Qwen3.6-35B-A3B-GGUF"] == "UD-Q4_K_XL"
     listed = QWEN_FILES + [
         "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
         "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",

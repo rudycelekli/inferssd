@@ -56,6 +56,12 @@ def add_arguments(launch: argparse.ArgumentParser) -> None:
     launch.add_argument("--resources", type=Path, help="inferssd-engine 1 deployment descriptor")
     launch.add_argument("--template", type=Path, help="explicit chat template, overrides resources")
     launch.add_argument("--model", type=Path, required=True)
+    launch.add_argument("-mm", "--mmproj", type=Path, help="local multimodal projector GGUF")
+    launch.add_argument(
+        "--no-ssd-experts",
+        action="store_true",
+        help="load all experts with the standard model loader",
+    )
     launch.add_argument(
         "--ple",
         "--shard",
@@ -210,6 +216,8 @@ def specification(args: argparse.Namespace, *, strategy: bool = False) -> Launch
         main_gpu=args.main_gpu,
         split_mode=args.split_mode,
         tensor_split=args.tensor_split,
+        mmproj=str(args.mmproj.resolve()) if args.mmproj else None,
+        no_ssd_experts=args.no_ssd_experts,
     )
 
 

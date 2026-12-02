@@ -137,7 +137,15 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
 #if defined(LLAMA_SSD_STORE)
     auto opened = ssd::store::source_index::open(ml.paths);
     if (!opened) { throw std::runtime_error(opened.error); }
-    const auto built = ssd::store::expert_layout::build(routed, opened.value->view());
+    ssd::store::expert_layout built;
+    try {
+        built = ssd::store::expert_layout::build(routed, opened.value->view());
+    } catch (const std::runtime_error &) {
+        // A valid ordinary GGUF can have changing expert shapes or another layout the
+        // SSD store cannot stream. The ordinary loader still needs the model's tensor facts.
+        out += "null";
+        return;
+    }
     const ssd_expert_layout & layout = *built.abi();
     // The largest expert's bytes (its three roles) and the most one expert's three role reads come to.
     uint64_t expert_bytes = 0, expert_read_bytes = 0;
@@ -194,7 +202,7 @@ void experts(std::string & out, llama_model_loader & ml, const llama_hparams & h
     number(out, expert_read_bytes);
     out += '}';
 #else
-    throw std::runtime_error("the routed experts' layout needs the SSD expert store (LLAMA_SSD_STORE=ON)");
+    out += "null";
 #endif
 }
 

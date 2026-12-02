@@ -57,6 +57,8 @@ printf '%s  %s\n' "$PYTHON_SHA256" "$stage/python.tar.gz" | shasum -a 256 -c - >
     die 'the Python download does not match its checksum'
 tar -xzf "$stage/python.tar.gz" -C "$package"
 python="$package/python/bin/python3"
+"$python" -I "$root/scripts/package-llama-compat.py" macos-arm64 "$package"
+"$python" -I "$root/scripts/package-llama-ssd.py" "$package" --jobs "$jobs" --macos-minimum "$MACOS_MINIMUM"
 pip() { "$python" -m pip --disable-pip-version-check --no-cache-dir "$@"; }
 ls "$package/python/bin" >"$stage/python-bin"
 # Only the pinned wheels, then the framework built offline with the pinned setuptools.

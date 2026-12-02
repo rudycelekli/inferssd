@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select one complete tested quantization and download it at a pinned revision."""
+"""Select GGUFs from a Hugging Face repository and download one pinned snapshot."""
 
 from __future__ import annotations
 
@@ -7,60 +7,146 @@ import re
 import shutil
 import sys
 from collections.abc import Sequence
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Optional
 
 from inferssd.app import catalog
 
 MODELS = {model.repo: model.quantization for model in catalog.MODELS}
 HEADS = {model.repo: model.head for model in catalog.MODELS if model.head}
-SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf$")
+REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+SPLIT = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})\.gguf", re.I)
+GLOB_LITERAL = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
+
+
+@dataclass(frozen=True)
+class Download:
+    model: Path
+    projector: Optional[Path] = None
 
 
 def selection(reference: str) -> tuple[str, str]:
-    repo, _, quant = reference.partition(":")
-    if repo not in MODELS:
-        raise ValueError("-hf supports the README models: " + ", ".join(MODELS))
-    if quant and quant != MODELS[repo]:
-        raise ValueError(f"the tested quantization for {repo} is {MODELS[repo]}")
-    return repo, MODELS[repo]
-
-
-def select_files(names: Sequence[str], quant: str) -> list[str]:
-    # Match a full quantization token, never Q4_K in Q4_K_M or a vision projector.
-    token = re.compile(r"(?:^|[-./_])" + re.escape(quant) + r"(?:[-./]|$)", re.I)
-    files = sorted(
-        name
-        for name in names
-        if name.endswith(".gguf")
-        and token.search(PurePosixPath(name).name)
-        and "mmproj" not in PurePosixPath(name).name.lower()
-        and not PurePosixPath(name).name.lower().startswith("mtp-")
-    )
-    if not files:
-        raise ValueError(f"no {quant} GGUF files found in the Hugging Face repository")
-    for name in files:
-        path = PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts or "\\" in name:
-            raise ValueError("unsafe model filename in repository")
-    matches = [SPLIT.fullmatch(name) for name in files]
-    if len(files) == 1 and matches[0] is None:
-        return files
-    if any(match is None for match in matches):
-        raise ValueError("ambiguous GGUF selection: expected one complete shard set")
-    parts = [match.groups() for match in matches if match is not None]
-    prefix, _, total = parts[0]
-    count = int(total)
+    repo, colon, quant = reference.partition(":")
     if (
-        count < 1
-        or len(files) != count
-        or any(p != prefix or t != total for p, _, t in parts)
-        or [int(number) for _, number, _ in parts] != list(range(1, count + 1))
+        not REPO.fullmatch(repo)
+        or ".." in repo
+        or "--" in repo
+        or any(part.strip(".-") != part for part in repo.split("/"))
     ):
-        raise ValueError("incomplete or ambiguous GGUF shard set; refusing to download")
+        raise ValueError("-hf requires a Hugging Face repository in owner/name form")
+    if colon and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", quant):
+        raise ValueError("invalid Hugging Face quantization; use -hff to select an exact GGUF path")
+    return repo, quant
+
+
+def check_filename(name: str) -> None:
+    # Reject traversal and Windows drive or alternate-stream syntax on every host.
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts) or re.search(r"[\\:\x00-\x1f]", name):
+        raise ValueError("unsafe GGUF filename in Hugging Face repository")
+    if sys.platform == "win32" and (
+        any(part.rstrip(" .") != part or PureWindowsPath(part).is_reserved() for part in parts)
+        or re.search(r'[<>"|?*]', name)
+    ):
+        raise ValueError(f"GGUF filename cannot be stored on Windows: '{name}'")
+
+
+def is_model(name: str) -> bool:
+    filename = PurePosixPath(name).name.lower()
+    return (
+        filename.endswith(".gguf")
+        and "mmproj" not in filename
+        and "imatrix" not in filename
+        and not filename.startswith(("mtp-", "lora-"))
+    )
+
+
+def quant_pattern(quant: str) -> re.Pattern[str]:
+    return re.compile(r"(?:^|[-._])" + re.escape(quant) + r"(?=[-.]|$)", re.I)
+
+
+def select_files(
+    names: Sequence[str],
+    quant: str = "",
+    *,
+    filename: str = "",
+    default_quant: Optional[str] = None,
+) -> list[str]:
+    """Select one model and return its shards in loader order."""
+    available = set(names)
+    if filename:
+        if not filename.lower().endswith(".gguf") or filename not in available:
+            raise ValueError(f"GGUF file '{filename}' not found in the Hugging Face repository")
+    else:
+        candidates = []
+        for name in sorted(available):
+            if is_model(name):
+                shard = SPLIT.fullmatch(name)
+                if shard is None or shard[2] == "00001":
+                    candidates.append(name)
+        preferences = (quant,) if quant else (default_quant, "Q4_K_M", "Q8_0")
+        for preferred in dict.fromkeys(preferences):
+            if preferred:
+                token = quant_pattern(preferred)
+                filename = next(
+                    (name for name in candidates if token.search(PurePosixPath(name).name)), ""
+                )
+                if filename:
+                    break
+        if not filename:
+            if quant:
+                raise ValueError(f"no {quant} GGUF files found; use -hff to select an exact path")
+            if not candidates:
+                raise ValueError("no model GGUF files found in the Hugging Face repository")
+            filename = candidates[0]
+
+    check_filename(filename)
+    split = SPLIT.fullmatch(filename)
+    if split is None:
+        return [filename]
+    prefix, index, total = split.groups()
+    count = int(total)
+    suffix = filename[split.end(3) :]
+    files = [f"{prefix}-{part:05d}-of-{total}{suffix}" for part in range(1, count + 1)]
+    if not 1 <= int(index) <= count or count > len(available) or not available.issuperset(files):
+        raise ValueError(f"incomplete GGUF shard set for '{filename}'")
     return files
 
 
-def download(reference: str, revision: str, root: Path) -> Path:
+def quant_bits(name: str) -> int:
+    shard = SPLIT.fullmatch(name)
+    stem = PurePosixPath(shard[1] if shard else name[:-5]).name
+    tag = re.search(r"[-.]([a-z0-9_]+)$", stem, re.I)
+    bits = re.search(r"[0-9]+", tag[1]) if tag else None
+    return int(bits[0]) if bits else 0
+
+
+def select_projector(names: Sequence[str], model: str) -> Optional[str]:
+    """Use the nearest projector at or above the model, then the closest quantization."""
+    parents = set(PurePosixPath(model).parents)
+    candidates = (
+        PurePosixPath(name)
+        for name in names
+        if name.lower().endswith(".gguf") and "mmproj" in PurePosixPath(name).name.lower()
+    )
+    bits = quant_bits(model)
+    ranked = [
+        (-len(path.parent.parts), abs(quant_bits(str(path)) - bits), str(path))
+        for path in candidates
+        if path.parent in parents
+    ]
+    return min(ranked)[2] if ranked else None
+
+
+def download(
+    reference: str,
+    revision: str,
+    root: Path,
+    *,
+    filename: str = "",
+    auto_projector: bool = True,
+) -> Download:
     repo, quant = selection(reference)
     try:
         from huggingface_hub import HfApi, snapshot_download
@@ -72,17 +158,32 @@ def download(reference: str, revision: str, root: Path) -> Path:
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise ValueError("Hugging Face did not return a pinned commit")
         siblings = info.siblings or []
-        files = select_files([item.rfilename for item in siblings], quant)
-        # the model's draft head, which the launch drafts with where it pays (MTP)
-        if repo in HEADS and any(item.rfilename == HEADS[repo] for item in siblings):
-            files.append(HEADS[repo])
+        names = [item.rfilename for item in siblings]
+        default_quant = MODELS.get(repo)
+        files = select_files(names, quant, filename=filename, default_quant=default_quant)
+        model = files[0]
+        projector = select_projector(names, model) if auto_projector else None
+        if projector is not None:
+            projector_files = select_files(names, filename=projector)
+            projector = projector_files[0]
+            files.extend(projector_files)
+        # Keep the tested model's paired draft head available to the launch strategy.
+        head = HEADS.get(repo)
+        if (
+            head is not None
+            and head in names
+            and default_quant
+            and quant_pattern(default_quant).search(PurePosixPath(model).name)
+        ):
+            files.append(head)
+        files = list(dict.fromkeys(files))
         sizes = {
             item.rfilename: item.size
             for item in siblings
             if isinstance(item.size, int) and item.size > 0
         }
         if any(name not in sizes for name in files):
-            raise ValueError("Hugging Face did not return the size of every GGUF shard")
+            raise ValueError("Hugging Face did not return the size of every selected GGUF file")
         # One directory per repository: the Hub client compares each file with its
         # metadata, so a commit that leaves a shard unchanged does not fetch it again.
         directory = root / repo.replace("/", "--")
@@ -96,23 +197,22 @@ def download(reference: str, revision: str, root: Path) -> Path:
         if missing and shutil.disk_usage(directory).free < missing + 1024**3:
             raise ValueError(f"not enough SSD space: need {missing / 1024**3:.1f} GiB + 1 GiB")
         print(
-            f"{repo}:{quant}: {len(files)} files, "
-            f"{sum(sizes[name] for name in files) / 1024**3:.1f} GiB; {directory}",
+            f"{repo}: {len(files)} files, {sum(sizes[name] for name in files) / 1024**3:.1f} GiB; "
+            f"{directory / model}",
             file=sys.stderr,
         )
-        # local_dir preserves shard filenames for native sibling discovery. The Hub
-        # client resumes interrupted transfers and verifies its download metadata.
+        # Preserve relative shard paths and only match the exact selected filenames.
         snapshot_download(
             repo_id=repo,
             revision=commit,
-            allow_patterns=files,
+            allow_patterns=[name.translate(GLOB_LITERAL) for name in files],
             local_dir=directory,
             max_workers=2,
         )
         for name in files:
             if not (directory / name).is_file() or (directory / name).stat().st_size != sizes[name]:
                 raise ValueError(f"download incomplete: {name}; run the command again to resume")
-        return directory / files[0]
+        return Download(directory / model, directory / projector if projector is not None else None)
     except (OSError, ValueError):
         raise
     except Exception as error:

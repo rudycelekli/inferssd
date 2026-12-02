@@ -9,6 +9,7 @@ import math
 import ntpath
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import ModuleType
@@ -83,8 +84,7 @@ MODEL_OPTIONS = frozenset(
 
 # Each model profile's chat template: a bundled template replaces the GGUF's,
 # and None keeps the template in the GGUF. The expert count comes from the model.
-# A model with routed experts needs a profile, for the engine executes routed experts
-# by architecture; a model without them runs without one.
+# SSD expert streaming is selected by architecture. Other models use the ordinary graph.
 PROFILES: dict[str, Optional[str]] = {
     "dsv": "deepseek-ai-DeepSeek-V4.1.jinja",
     "muse": "muse-spark.jinja",
@@ -152,6 +152,8 @@ class LaunchSpec:
     main_gpu: Optional[int] = None
     split_mode: Optional[str] = None
     tensor_split: Optional[str] = None
+    mmproj: Optional[str] = None
+    no_ssd_experts: bool = False
 
 
 def gpu_arguments(spec: LaunchSpec) -> list[str]:
@@ -409,6 +411,8 @@ def _resolve(
         "--main-gpu",
     }
     protected.update(MODEL_OPTIONS)
+    if spec.mmproj:
+        protected.update(("-mm", "--mmproj", "--mmproj-url", "--no-mmproj", "--no-mmproj-auto"))
     glued = (
         "-m",
         "-hf",
@@ -459,20 +463,35 @@ def _resolve(
     for path in paths:
         if not s.value("is_file", path):
             raise ValueError("missing GGUF file: " + path)
-    experts = facts.experts is not None
     profile = s.inputs.profile or ARCHITECTURES.get(facts.architecture or "")
-    if not profile and experts:
-        raise ValueError(
-            f"no model profile for the GGUF architecture {facts.architecture}; choose one with "
-            "--profile " + ", ".join(PROFILES)
+    routed = facts.experts
+    experts = (
+        routed is not None and facts.architecture in SSD_ARCHITECTURES and not spec.no_ssd_experts
+    )
+    if routed is not None and not experts:
+        formats = Counter(dict(facts.layer_format_bytes))
+        formats.update(dict(routed.format_bytes))
+        facts = replace(
+            facts,
+            experts=None,
+            dense_bytes=facts.dense_bytes + routed.routed_bytes,
+            dense_read_bytes=None,
+            layer_format_bytes=tuple(formats.most_common()),
+            cuda_layer_bytes=(),
         )
+    mmproj = s.text("resolved_path", spec.mmproj) if spec.mmproj else None
+    if mmproj is not None and not s.value("is_file", mmproj):
+        raise ValueError("missing multimodal projector: " + mmproj)
     # The engine's GPU backends: the descriptor's, else its build's; None when neither says.
     gpu_backends = resources.gpu_backends if resources is not None else None
     if gpu_backends is None:
         built = s.value("engine_gpu_backends", binary)
         gpu_backends = None if built is None else tuple(cast(list[str], built))
-    # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
-    fit_layers = profile == "kimi-k3" and bool(gpu_backends)
+    # Fit ordinary weights to the available devices. K3 fits its non-expert weights before
+    # the SSD tier takes the remaining memory.
+    fit_layers = bool(gpu_backends) and (
+        profile == "kimi-k3" or not experts and profile != "gemma4"
+    )
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
     if not template_path and profile and bundled:
@@ -618,6 +637,8 @@ def _resolve(
         command = [binary, "-m", model, *placement]
         for shard in spec.shards:
             command += ["--shard", shard]
+        if mmproj is not None:
+            command += ["--mmproj", mmproj]
         command += ["--ssd-settings", settings, "--ssd-telemetry", telemetry]
         if not spec.layer_events:
             command.append("--ssd-no-layer-events")
@@ -670,7 +691,8 @@ def _resolve(
         for option, number in zip(sampling[::2], sampling[1::2]):
             if option not in named:
                 command += [option, number]
-        if spec.prompt_cache is None:
+        # Durable cached state is keyed by the language model and does not identify the projector.
+        if spec.prompt_cache is None or mmproj is not None:
             command += ["--cache-ram", "0"]
         else:
             # One directory per model, named as its file is without the shard suffix.
@@ -779,7 +801,7 @@ def _resolve(
         # the MTP head published with the model, looked for once the strategy runs
         drafter = (
             DraftHead(lambda: draft_head(s, model, os_path), head_facts, measure)
-            if facts.architecture in DRAFT_ARCHITECTURES
+            if experts and facts.architecture in DRAFT_ARCHITECTURES
             else None
         )
         # The strategy fills what the user left unset; the checks below see the result.

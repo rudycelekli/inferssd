@@ -57,7 +57,7 @@ def setup(tmp_path, platform="linux", automatic=False):
     }
     tensors = [(f"blk.0.ffn_{r}_exps.weight", (32, 32, 256), Q8_0) for r in ("up", "gate", "down")]
     tensors.append(("blk.0.attn_norm.weight", (32,), F32))
-    model = model_file(root / "model.gguf", host, tensors, {})
+    model = model_file(root / "model.gguf", host, tensors, {"general.architecture": "muse-spark"})
     spec = LaunchSpec(model, 8080, str(settings), (("prefetch.depth", "2"),), str(binary))
     inputs = LaunchInput(str(root), (("PATH", "/bin"), ("PRIVATE_TOKEN", "never-persist")))
     out = tmp_path / "run"
@@ -751,13 +751,19 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
         assert "--temp" not in argv
 
 
-def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_refused(tmp_path):
+def test_an_explicit_profile_overrides_the_architecture(tmp_path):
     inputs, spec, host, adapter, out = setup(tmp_path)
     model = model_file(tmp_path / "model.gguf", host, *deepseek_like())
     result = resolve(replace(inputs, profile="muse"), replace(spec, model=model), adapter, out)
     assert json.loads(result.outputs[-1].text)["profile"] == "muse" and "--temp" not in result.argv
+
+
+@pytest.mark.parametrize("platform", ["darwin", "windows"])
+@pytest.mark.parametrize("architecture,resident", [("qwen3moe", False), ("qwen35moe", True)])
+def test_routed_models_can_use_the_standard_loader(tmp_path, platform, architecture, resident):
+    inputs, spec, host, adapter, out = setup(tmp_path, platform, automatic=True)
     tensors, kv = moe(
-        "mystery",
+        architecture,
         layers=1,
         experts=4,
         used=2,
@@ -767,11 +773,27 @@ def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_re
         up=Q8_0,
         down=Q8_0,
     )
-    other = model_file(tmp_path / "other.gguf", host, tensors, kv)
-    second = tmp_path / "second"
-    second.mkdir()
-    with pytest.raises(ValueError, match="no model profile for the GGUF architecture mystery"):
-        resolve(replace(inputs, profile=""), replace(spec, model=other), adapter, second)
+    model = model_file(tmp_path / "other.gguf", host, tensors, kv)
+    result = resolve(
+        replace(inputs, profile=""),
+        replace(spec, model=model, no_ssd_experts=resident),
+        adapter,
+        out,
+        platform=platform,
+    )
+    assert result.code == 0
+    assert "--defer-experts" not in result.argv
+    assert json.loads(result.outputs[-1].text)["effective"]["values"]["expert.source"] == []
+
+
+def test_multimodal_launch_uses_the_projector_without_the_text_prompt_cache(tmp_path):
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    projector = tmp_path / "projector.gguf"
+    projector.write_bytes(b"GGUF")
+    result = resolve(inputs, replace(spec, mmproj=str(projector)), adapter, out)
+    index = result.argv.index("--mmproj")
+    assert result.argv[index + 1] == str(projector)
+    assert "--cache-disk" not in result.argv and "--prefix-cache" not in result.argv
 
 
 def test_the_users_sampling_wins(tmp_path):

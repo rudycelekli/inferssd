@@ -139,6 +139,11 @@ build_source() {
     fi
     "$py" scripts/engine-resources.py --build "build-$preset" \
         --output "$release/engine-resources.json"
+    if [ "$system" = darwin ] && [ -f scripts/package-llama-compat.py ]; then
+        "$py" -I scripts/package-llama-compat.py macos-arm64 "$release"
+        "$py" -I scripts/package-llama-ssd.py "$release" --jobs "$jobs" --macos-minimum 15.0
+        INFERSSD_RESOURCES="$release/engine-resources.json" "$release/venv/bin/inferssd" llama version
+    fi
     "$release/venv/bin/inferssd" cli --help >/dev/null
     "$release/venv/bin/inferssd" serve --help >/dev/null
     # Everything below may publish a pointer to this fully verified release.

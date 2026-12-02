@@ -41,6 +41,8 @@ containing:
   the Vulkan loader or the CUDA runtime, and Visual C++ runtimes.
 - `python/`: pinned python-build-standalone CPython3.12 with the framework and hash-pinned Hub
   client dependencies. No package installation happens on the user's machine.
+- `llama.cpp/`: upstream compatibility tools. `llama-ssd/` contains the CPU inference tools
+  that stream over-budget GGUF weights using Windows unbuffered file reads.
 - `engine-resources.json`: paths relative to the package, including templates and probes.
 - `templates/` and `licenses/`.
 

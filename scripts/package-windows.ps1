@@ -4,6 +4,8 @@ param(
   [ValidateSet('vulkan', 'cuda')][string]$Backend = 'vulkan',
   [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
   [string]$BuildDirectory = '',
+  # Optional directory with exact pinned archives from an earlier build.
+  [string]$ArchiveCache = '',
   [int]$Jobs = 2,
   # ggml-cuda's default for a CUDA 12.8+ toolkit (engine/ggml/src/ggml-cuda/CMakeLists.txt): PTX for
   # Maxwell, Pascal, Volta, Turing and Ampere, compiled by the driver on first use, and real code for
@@ -31,8 +33,16 @@ function Native([string]$Command, [string[]]$Arguments) {
   & $Command @Arguments
   if ($LASTEXITCODE -ne 0) { throw "$Command failed ($LASTEXITCODE)." }
 }
+function CachedArchive([string]$Name) {
+  if ($ArchiveCache) {
+    $local = Join-Path $ArchiveCache $Name
+    if (Test-Path -LiteralPath $local -PathType Leaf) { return (Resolve-Path -LiteralPath $local).Path }
+  }
+}
 function Download([string]$Url, [string]$Path, [string]$Sha256) {
-  Invoke-WebRequest -UseBasicParsing -UserAgent 'inferssd-build' -Uri $Url -OutFile $Path
+  $cached = CachedArchive ([IO.Path]::GetFileName($Path))
+  if ($cached) { Copy-Item -LiteralPath $cached -Destination $Path }
+  else { Invoke-WebRequest -UseBasicParsing -UserAgent 'inferssd-build' -Uri $Url -OutFile $Path }
   if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) { throw "Download checksum mismatch: $Url" }
 }
 $temporary = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -83,20 +93,33 @@ try {
     $runtimeFiles | Copy-Item -Destination (Join-Path $package 'bin')
     $runtimeFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
     Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH 'LICENSE') -Destination (Join-Path $package 'licenses\LICENSE-CUDA.txt')
-  } else {
-    $runtime = Join-Path $stage 'vulkan-runtime.zip'
-    Download 'https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip' $runtime 'a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a'
-    Expand-Archive -LiteralPath $runtime -DestinationPath (Join-Path $stage 'vulkan-runtime')
-    $runtimeRoot = Join-Path $stage 'vulkan-runtime\VulkanRT-X64-1.4.363.0-Components'
+  }
+  # The upstream compatibility runtime uses Vulkan in both Windows packages.
+  $runtime = Join-Path $stage 'vulkan-runtime.zip'
+  Download 'https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip' $runtime 'a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a'
+  Expand-Archive -LiteralPath $runtime -DestinationPath (Join-Path $stage 'vulkan-runtime')
+  $runtimeRoot = Join-Path $stage 'vulkan-runtime\VulkanRT-X64-1.4.363.0-Components'
+  Copy-Item -LiteralPath (Join-Path $runtimeRoot 'VulkanRT-License.txt') -Destination (Join-Path $package 'licenses')
+  if ($Backend -eq 'vulkan') {
     Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $package 'bin')
     Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $build 'bin')
-    Copy-Item -LiteralPath (Join-Path $runtimeRoot 'VulkanRT-License.txt') -Destination (Join-Path $package 'licenses')
   }
 
   $pythonArchive = Join-Path $stage 'python.tar.gz'
   Download 'https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz' $pythonArchive '1f2ab53880fc67ea323398c6388e05af28addc99a8e389209f08a51fdff4b149'
   Native tar @('-xzf', $pythonArchive, '-C', $package)
   $python = Join-Path $package 'python\python.exe'
+  $compatArgs = @('-I', (Join-Path $PSScriptRoot 'package-llama-compat.py'), 'windows-x64', $package)
+  $compatArchive = CachedArchive 'llama-compat-windows.zip'
+  if ($compatArchive) { $compatArgs += @('--archive', $compatArchive) }
+  Native $python $compatArgs
+  $ssdArgs = @('-I', (Join-Path $PSScriptRoot 'package-llama-ssd.py'), $package, '--jobs', [string]$Jobs)
+  $sourceArchive = CachedArchive 'llama.cpp.tar.gz'
+  if ($sourceArchive) { $ssdArgs += @('--archive', $sourceArchive) }
+  $tlsArchive = CachedArchive 'libressl-4.4.1.tar.gz'
+  if ($tlsArchive) { $ssdArgs += @('--tls-archive', $tlsArchive) }
+  Native $python $ssdArgs
+  Copy-Item -LiteralPath (Join-Path $runtimeRoot 'x64\vulkan-1.dll') -Destination (Join-Path $package 'llama.cpp')
   Native $python @('-I', '-X', 'utf8', '-m', 'pip', '--disable-pip-version-check', '--no-cache-dir', 'install', '--no-warn-script-location', '--only-binary=:all:', '--require-hashes', '-r', (Join-Path $PSScriptRoot 'package-windows-requirements.txt'))
   Native $python @('-I', '-X', 'utf8', '-m', 'pip', '--disable-pip-version-check', '--no-cache-dir', 'install', '--no-warn-script-location', '--no-deps', '--no-build-isolation', '--no-index', (Join-Path $root 'framework'))
   Native $python @('-I', '-m', 'pip', 'uninstall', '-y', '-q', 'pip', 'setuptools')
@@ -108,7 +131,7 @@ try {
   $crt = if ($env:VCToolsRedistDir) { Join-Path $env:VCToolsRedistDir 'x64' } else { '' }
   $crtFiles = if ($crt -and (Test-Path -LiteralPath $crt)) { @(Get-ChildItem -LiteralPath $crt -Recurse -Filter '*.dll' | Where-Object {$_.Directory.Name -match '^Microsoft\.VC[0-9]+\.CRT$'}) } else { @() }
   if (!$crtFiles.Count) { throw 'The Visual C++ redistributable CRT files were not found; run from vcvars64.bat.' }
-  foreach ($folder in 'bin', 'python') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
+  foreach ($folder in 'bin', 'python', 'llama.cpp', 'llama-ssd') { $crtFiles | Copy-Item -Destination (Join-Path $package $folder) -Force }
   $crtFiles | Copy-Item -Destination (Join-Path $build 'bin') -Force
   Native clang++ @('--target=x86_64-pc-windows-msvc', '-std=c++17', '-O2', '-DUNICODE', '-D_UNICODE', (Join-Path $PSScriptRoot 'windows-launcher.cpp'), '-o', (Join-Path $package 'bin\inferssd.exe'))
   Native $python @('-I', (Join-Path $PSScriptRoot 'engine-resources.py'), '--build', $build, '--output', (Join-Path $stage 'resources.json'))
@@ -136,6 +159,7 @@ try {
     $version = (& $command --version --json | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0 -or !$version.label) { throw 'The packaged command has no valid build label.' }
     Native $command @('serve', '--help')
+    Native $command @('llama', 'version')
   } finally { $env:INFERSSD_RESOURCES = $previousResources }
   if ($version.version -notmatch '^[0-9]{6}\.[1-9][0-9]*$') { throw 'The packaged command has no <yymmdd>.<build> version.' }
   $name = 'inferssd-' + $version.version + '-' + $suffix
