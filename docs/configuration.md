@@ -61,6 +61,12 @@ holds; zero sets no limit of its own, and a value below the starting size keeps
 the starting size. To keep part of a card for something else, set one of these
 rather than a smaller budget.
 
+For Hy4-Flash, the launcher defaults to `vram.budget = 0` on CUDA and ROCm.
+The CPU sink computes routed experts while the dense layers can still run on
+the GPU. Grouped GPU experts quantize intermediate activations differently
+from the CPU kernels, which can change generated tokens. An explicit
+`vram.budget = auto` or a positive byte budget enables GPU expert placement.
+
 `kv.spill_directory` accepts one existing local SSD directory. With a growable attention
 cache and one sequence, context fitting admits a larger logical window when the SSD
 has room for the cache and the original devices can stage the active layers. The

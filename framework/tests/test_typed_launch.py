@@ -727,6 +727,7 @@ def qwen_like(arch="qwen4exp"):
         (qwen_like, "qwen4exp"),
         (partial(qwen_like, "qwen35moe"), "qwen35moe"),
         (partial(qwen_like, "kimi-k3"), "kimi-k3"),
+        (partial(qwen_like, "hy_v4_flash"), "hy_v4_flash"),
     ],
 )
 def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
@@ -749,6 +750,44 @@ def test_the_profile_follows_the_gguf_architecture(tmp_path, layout, profile):
         assert argv[argv.index("--temp") : argv.index("--temp") + 8] == sampling
     else:
         assert "--temp" not in argv
+
+
+@pytest.mark.parametrize(
+    "arch,backends,expected",
+    [
+        ("hy_v4_flash", ["CUDA"], 0),
+        ("hy_v4_flash", ["ROCm"], 0),
+        ("hy_v4_flash", ["Vulkan"], "auto"),
+        ("hy_v4_flash", [], "auto"),
+        ("qwen4exp", ["CUDA"], "auto"),
+    ],
+)
+def test_hy4_experts_use_the_cpu_by_default_for_tier_builds(tmp_path, arch, backends, expected):
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    host["engine_gpu_backends"] = backends
+    model = model_file(tmp_path / "model.gguf", host, *qwen_like(arch))
+    result = resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
+    settings = parse((out / "settings.ssd").read_text(), overrides=spec.overrides)
+    assert settings.at("vram.budget").value == expected
+    assert settings.at("vram.budget").origin == ("file" if expected == 0 else "default")
+    assert "--defer-experts" in result.argv
+    assert result.argv[result.argv.index("-ngl") + 1] == "99"
+
+
+@pytest.mark.parametrize("origin", ["file", "cli"])
+@pytest.mark.parametrize("budget", ["auto", "1048576"])
+def test_the_users_hy4_expert_budget_wins(tmp_path, origin, budget):
+    inputs, spec, host, adapter, out = setup(tmp_path, automatic=True)
+    model = model_file(tmp_path / "model.gguf", host, *qwen_like("hy_v4_flash"))
+    if origin == "file":
+        with Path(spec.settings_file).open("a") as settings_file:
+            settings_file.write(f"vram.budget={budget}\n")
+    else:
+        spec = replace(spec, overrides=spec.overrides + (("vram.budget", budget),))
+    resolve(replace(inputs, profile=""), replace(spec, model=model), adapter, out)
+    settings = parse((out / "settings.ssd").read_text(), overrides=spec.overrides)
+    assert settings.at("vram.budget").value == ("auto" if budget == "auto" else int(budget))
+    assert settings.at("vram.budget").origin == origin
 
 
 def test_an_explicit_profile_overrides_the_architecture_and_an_unknown_one_is_refused(tmp_path):

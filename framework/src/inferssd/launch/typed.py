@@ -92,6 +92,7 @@ PROFILES: dict[str, Optional[str]] = {
     "qwen4exp": None,  # Qwen3.8-Flash-Next
     "qwen35moe": None,  # Qwen3.6-35B-A3B; its GGUF carries the model's sampling
     "gemma4": None,  # Gemma 4
+    "hy_v4_flash": None,  # Hy4-Flash
 }
 # Architectures with a routed SSD executor in llama_ssd::describe_experts.
 SSD_ARCHITECTURES = {
@@ -100,6 +101,7 @@ SSD_ARCHITECTURES = {
     "kimi-k3": "kimi-k3",
     "qwen4exp": "qwen4exp",
     "qwen35moe": "qwen35moe",
+    "hy_v4_flash": "hy_v4_flash",
 }
 # The default launch profile also covers ordinary-graph models.
 ARCHITECTURES = {**SSD_ARCHITECTURES, "gemma4": "gemma4"}
@@ -473,6 +475,7 @@ def _resolve(
         gpu_backends = None if built is None else tuple(cast(list[str], built))
     # K3 fits its non-expert weights before the SSD tier takes the remaining memory.
     fit_layers = profile == "kimi-k3" and bool(gpu_backends)
+    tier = set(TIER_BACKENDS) & set(gpu_backends or ())
     bundled = PROFILES[profile] if profile else None
     template_path = spec.template
     if not template_path and profile and bundled:
@@ -510,6 +513,24 @@ def _resolve(
                 )
                 if item.key in ("model.engram_prefetch", "model.hc_fused")
                 and item.origin == "default"
+                else item
+                for item in value.entries
+            ),
+        )
+    if tier and facts.architecture == "hy_v4_flash" and value.at("vram.budget").origin == "default":
+        # Hy4's grouped CUDA experts use a different intermediate quantization from CPU experts.
+        # Keep the CPU expert arithmetic by default. The dense GPU placement is independent.
+        value = replace(
+            value,
+            entries=tuple(
+                replace(
+                    item,
+                    value=0,
+                    origin="file",
+                    location="model profile hy_v4_flash",
+                    receipt=" source=model; profile=hy_v4_flash; CPU expert arithmetic",
+                )
+                if item.key == "vram.budget"
                 else item
                 for item in value.entries
             ),
@@ -800,7 +821,6 @@ def _resolve(
     # The launch reads the VRAM tier's GPUs through their driver: nvidia-smi for CUDA, amdkfd for
     # ROCm. With the engine's backends unknown, the engine itself refuses a budget it has no tier
     # for.
-    tier = set(TIER_BACKENDS) & set(gpu_backends or ())
     if value.at("vram.budget").value != 0 and tier:
         if not s.value("gpu_available"):
             raise ValueError(
